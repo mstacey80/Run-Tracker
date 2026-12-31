@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Run Tracker</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9eef2;--fg:#10233f;--card:#fff;--go:#b8370f;--line:#10233f33}
+@media(prefers-color-scheme:dark){:root{--bg:#0c1a30;--fg:#eef4fa;--card:#162845;--line:#eef4fa33}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;padding:calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom));max-width:480px;margin:auto}
+#dist{font:800 clamp(5rem,30vw,9rem)/1 "Arial Narrow",system-ui;font-variant-numeric:tabular-nums;font-stretch:condensed}
+#lane{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:2px;margin:8px 0 20px}
+#lane i{height:12px;background:var(--line);overflow:hidden}
+#lane b{display:block;height:100%;width:0;background:var(--go)}
+.row{display:flex;gap:12px;margin-bottom:12px}
+.row>*{flex:1}
+.stat strong{display:block;font-size:2rem;font-variant-numeric:tabular-nums}
+button,input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;width:100%;min-width:0}
+#start{background:var(--go);color:#fff;border:0;font-size:1.4rem;font-weight:700}
+label{display:flex;align-items:center;gap:6px}
+input{width:6rem}
+svg{display:block;width:100%}
+table{width:100%;border-collapse:collapse}
+td{padding:8px 0;border-top:1px solid var(--line)}
+td:last-child{text-align:right}
+</style>
+</head>
+<body>
+<div id="dist">0.00</div>
+<div>kilometres</div>
+<div id="lane"></div>
+<div class="row">
+  <div class="stat"><strong id="time">0:00</strong>time</div>
+  <div class="stat"><strong id="pace">–</strong>average min/km</div>
+</div>
+<p id="status" role="status">Press Start outdoors and keep this screen on.</p>
+<div class="row"><button id="start">Start</button><label style="flex:none"><input id="target" type="number" inputmode="decimal" min="0.25" max="100" step="0.25" value="5">km target</label></div>
+<div class="row"><button id="finish" disabled>Finish</button></div>
+
+<table id="splits"></table>
+
+<div class="row"><button id="show" aria-expanded="false">Show graphs</button></div>
+<div id="graphs" hidden>
+<h2>Runs per day</h2><svg id="count" viewBox="0 0 340 170" fill="currentColor" font-size="10" role="img" aria-label="Runs per day"></svg>
+<h2>Time per km</h2><p>Total time ÷ total distance each day, in minutes</p><svg id="perkm" viewBox="0 0 340 170" fill="currentColor" font-size="10" role="img" aria-label="Minutes per kilometre per day"></svg>
+<h2>Saved runs</h2><table id="history"></table>
+</div>
+<div class="row"><button id="test">Test voice</button></div>
+
+<script>
+const $=id=>document.getElementById(id);
+let state='idle',dist=0,elapsed=0,since=0,last=null,quarters=0,kmTime=0,watch=null,lock=null,rejects=0,started=0,goal=5,hit=false;
+
+if(window.speechSynthesis)speechSynthesis.getVoices();   // start loading voices
+function say(text){
+  if(!window.speechSynthesis)return;
+  const u=new SpeechSynthesisUtterance(text),all=speechSynthesis.getVoices();
+  const v=all.find(v=>v.lang.startsWith('en'))||all[0];
+  if(v){u.voice=v;u.lang=v.lang}
+  speechSynthesis.speak(u);
+}
+
+// pips: 250 m each for targets up to 3 km, otherwise 1 km each
+let size=250;
+function buildLane(){
+  goal=Math.min(100,Math.max(.25,parseFloat($('target').value)||5));
+  $('target').value=goal;
+  size=goal<=3?250:1000;
+  $('lane').innerHTML='<i><b></b></i>'.repeat(Math.ceil(goal*1000/size));
+  try{localStorage.setItem('target',goal)}catch(e){}
+  render();
+}
+
+const now=()=>elapsed+(state==='running'?Date.now()-since:0);
+const clock=ms=>{const s=Math.round(ms/1000),h=Math.floor(s/3600),m=Math.floor(s/60)%60,p=x=>String(x).padStart(2,'0');return(h?h+':'+p(m):m)+':'+p(s%60)};
+const spoken=ms=>{const s=Math.round(ms/1000);return Math.floor(s/60)+' minutes '+(s%60)+' seconds'};
+
+function render(){
+  const t=now();
+  $('dist').textContent=(Math.floor(dist/10)/100).toFixed(2);
+  $('time').textContent=clock(t);
+  $('pace').textContent=dist>50?clock(t/(dist/1000)):'–';
+  document.querySelectorAll('#lane b').forEach((b,i)=>{
+    const len=Math.min(size,goal*1000-i*size);
+    b.style.width=Math.max(0,Math.min(1,(dist-i*size)/len))*100+'%';
+  });
+}
+setInterval(render,500);
+
+function announce(){
+  const q=Math.floor(dist/250);
+  if(q<=quarters)return;
+  const km=Math.floor(q/4),newKm=km>Math.floor(quarters/4),t=now();
+  quarters=q;
+  if(newKm){
+    const split=t-kmTime;kmTime=t;
+    say(`${km} kilometre${km>1?'s':''} complete. Last split ${spoken(split)}. Total time ${spoken(t)}.`);
+    const r=$('splits').insertRow();
+    r.insertCell().textContent='Kilometre '+km;
+    r.insertCell().textContent=clock(split);
+  }
+  if(q%4)say(`${q*0.25} kilometres`);
+}
+
+function metres(a,b){
+  const r=Math.PI/180,x=Math.sin((b.latitude-a.latitude)*r/2),y=Math.sin((b.longitude-a.longitude)*r/2);
+  return 12742000*Math.asin(Math.sqrt(x*x+Math.cos(a.latitude*r)*Math.cos(b.latitude*r)*y*y));
+}
+
+function onPosition(p){
+  const c=p.coords,acc=Math.round(c.accuracy);
+  $('status').textContent=acc>30?`Weak GPS (±${acc} m). Waiting for a better signal.`:`GPS good (±${acc} m)`;
+  if(state!=='running'||acc>30)return;
+  if(!last){last=p;return}
+  const d=metres(last.coords,c),dt=(p.timestamp-last.timestamp)/1000;
+  if(dt<=0||d<Math.max(5,acc*0.5))return;   // ignore standing jitter
+  if(d/dt>10){                              // ignore GPS jumps
+    if(++rejects>3){last=p;rejects=0}
+    return;
+  }
+  rejects=0;dist+=d;last=p;
+  announce();
+  if(!hit&&dist>=goal*1000){hit=true;say(`Target of ${goal} kilometres reached. Time ${spoken(now())}.`)}render();
+}
+
+function onError(e){
+  $('status').textContent=e.code===1?'Location is blocked. Allow location for this site in your browser settings, then reload.':'No GPS signal yet. Move into the open.';
+}
+
+async function keepAwake(){
+  try{lock=await navigator.wakeLock.request('screen')}catch(e){}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state==='running')keepAwake()});
+
+$('start').onclick=()=>{
+  if(!navigator.geolocation){$('status').textContent='This browser has no GPS access.';return}
+  if(state==='running'){
+    elapsed=now();state='paused';
+    $('start').textContent='Resume';
+    say('Run paused');
+  }else{
+    if(state==='done'){dist=elapsed=quarters=kmTime=0;hit=false;$('splits').replaceChildren()}
+    say(state==='paused'?'Run resumed':'Run started');   // also unlocks audio on iPhone
+    if(state!=='paused')started=Date.now();
+    state='running';since=Date.now();
+    $('target').disabled=true;last=null;rejects=0;
+    $('start').textContent='Pause';
+    $('finish').disabled=false;
+    if(watch===null)watch=navigator.geolocation.watchPosition(onPosition,onError,{enableHighAccuracy:true,maximumAge:0,timeout:15000});
+    keepAwake();
+  }
+  render();
+};
+
+$('finish').onclick=()=>{
+  elapsed=now();state='done';
+  navigator.geolocation.clearWatch(watch);watch=null;
+  if(lock)lock.release().catch(()=>{});
+  $('start').textContent='New run';
+  $('finish').disabled=true;
+  $('status').textContent='Run finished.';
+  say(`Run finished. ${(dist/1000).toFixed(2)} kilometres in ${spoken(elapsed)}.`);
+  $('target').disabled=false;
+  render();
+  runs.push({date:started,m:Math.round(dist),ms:elapsed});
+  try{localStorage.setItem('runs',JSON.stringify(runs));$('status').textContent='Run saved.'}
+  catch(e){$('status').textContent='Could not save. Note your results now.'}
+  history();
+};
+
+$('test').onclick=()=>say('0.25 kilometres');
+$('target').onchange=buildLane;
+
+let runs=[];
+try{runs=JSON.parse(localStorage.getItem('runs'))||[];$('target').value=localStorage.getItem('target')||5}catch(e){}
+
+function chart(id,values,dates){
+  const max=Math.max(...values),top=max?Math.ceil(max):1;
+  let g=`<path d="M28 15V140H340" fill="none" stroke="currentColor" opacity=".4"/><text x="22" y="19" text-anchor="end">${top}</text><text x="22" y="143" text-anchor="end">0</text>`;
+  values.forEach((v,i)=>{
+    const x=32+i*22,h=v/top*125;
+    g+=`<rect x="${x}" y="${140-h}" width="16" height="${h}" style="fill:var(--go)"/>`;
+    if(v)g+=`<text x="${x+8}" y="${136-h}" text-anchor="middle" font-size="8">${Number.isInteger(v)?v:v.toFixed(1)}</text>`;
+    g+=`<text x="${x+8}" y="153" text-anchor="middle">${dates[i].getDate()}</text>`;
+    if(!i||dates[i].getDate()===1)g+=`<text x="${x}" y="166">${dates[i].toLocaleDateString([],{month:'short'})}</text>`;
+  });
+  $(id).innerHTML=g;
+}
+function history(){
+  const dates=Array.from({length:14},(_,i)=>{const d=new Date();d.setDate(d.getDate()-13+i);return d});
+  const days=dates.map(d=>runs.filter(r=>new Date(r.date).toDateString()===d.toDateString()));
+  chart('count',days.map(a=>a.length),dates);
+  chart('perkm',days.map(a=>{const m=a.reduce((t,r)=>t+r.m,0),ms=a.reduce((t,r)=>t+r.ms,0);return m>50?ms/60/m:0}),dates);
+  $('history').replaceChildren();
+  if(!runs.length)$('history').insertRow().insertCell().textContent='Finish a run and it will appear here.';
+  [...runs].reverse().forEach(r=>{
+    const row=$('history').insertRow();
+    row.insertCell().textContent=new Date(r.date).toLocaleString([],{dateStyle:'medium',timeStyle:'short'});
+    row.insertCell().textContent=`${(r.m/1000).toFixed(2)} km, ${clock(r.ms)}`+(r.m>50?`, ${clock(r.ms/(r.m/1000))} /km`:'');
+  });
+}
+$('show').onclick=()=>{
+  const g=$('graphs');g.hidden=!g.hidden;
+  $('show').textContent=g.hidden?'Show graphs':'Hide graphs';
+  $('show').setAttribute('aria-expanded',!g.hidden);
+  history();
+};
+buildLane();
+window.onbeforeunload=e=>{if(state==='running'||state==='paused')e.preventDefault()};
+</script>
+</body>
+</html>
